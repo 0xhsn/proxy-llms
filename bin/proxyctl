@@ -1,0 +1,162 @@
+#!/usr/bin/env bash
+# proxyctl: operate the local CLI Proxy API and the models it serves.
+# The proxy on 127.0.0.1:8317 is the one stable interface. Every model, OAuth
+# (GPT, Claude) or API-key (GLM, Kimi K3, DeepSeek, OpenRouter), is registered
+# here once, then run from t3's Codex and Claude tabs. See ~/Proxy/README.md.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+HOME_DIR="$HOME/.cli-proxy-api"
+BASE="$HOME_DIR/config.base.yaml"
+PROVIDERS="$HOME_DIR/providers.d"
+CONFIG="$HOME_DIR/config.yaml"
+LOG="$HOME_DIR/server.log"
+BIN="$SCRIPT_DIR/cli-proxy-api"
+PORT=8317
+KEY="sk-local-7asan"
+CODEX_CFG="$HOME/.codex/config.toml"
+CODEX_UNPLUGGED="$HOME/.codex/config.toml.unplugged"
+
+die() { echo "proxyctl: $*" >&2; exit 1; }
+
+# ***** config assembly *****
+
+# rebuild config.yaml from the static base plus every provider snippet.
+# the source of truth is the snippet files; config.yaml is disposable output.
+rebuild() {
+  cp "$BASE" "$CONFIG"
+  if compgen -G "$PROVIDERS/*.yaml" >/dev/null; then
+    { echo ""; echo "openai-compatibility:"; cat "$PROVIDERS"/*.yaml; } >>"$CONFIG"
+  fi
+  echo "proxyctl: rebuilt $CONFIG ($(ls "$PROVIDERS"/*.yaml 2>/dev/null | wc -l) external provider(s))"
+}
+
+# ***** lifecycle *****
+
+is_running() { pgrep -f "cli-proxy-api --config" >/dev/null; }
+
+start() {
+  rebuild
+  if is_running; then echo "proxyctl: already running"; return; fi
+  [ -x "$BIN" ] || die "binary not found: $BIN"
+  nohup "$BIN" --config "$CONFIG" >>"$LOG" 2>&1 &
+  sleep 2
+  is_running && echo "proxyctl: started on 127.0.0.1:$PORT" || die "failed to start, see $LOG"
+}
+
+stop() { pkill -f "cli-proxy-api --config" && echo "proxyctl: stopped" || echo "proxyctl: not running"; }
+
+restart() { stop || true; sleep 1; start; }
+
+# reload just re-assembles config; the proxy watches the file and hot-reloads.
+reload() { rebuild; echo "proxyctl: config reloaded (watcher applies within ~2s)"; }
+
+status() {
+  if is_running; then echo "proxy:  running (pid $(pgrep -f 'cli-proxy-api --config' | head -1)) on :$PORT"; else echo "proxy:  stopped"; fi
+  if grep -q '^model_provider = "cliproxy"' "$CODEX_CFG" 2>/dev/null; then echo "codex:  plugged (t3 Codex tab -> proxy)"; else echo "codex:  unplugged (native OpenAI)"; fi
+  local n; n=$(ls "$PROVIDERS"/*.yaml 2>/dev/null | wc -l)
+  echo "extra:  $n external provider file(s) in $PROVIDERS"
+}
+
+logs() { tail -n "${1:-40}" "$LOG"; }
+
+# ***** models *****
+
+models() {
+  is_running || die "proxy not running (proxyctl start)"
+  curl -s "http://127.0.0.1:$PORT/v1/models" -H "Authorization: Bearer $KEY" \
+    | python3 -c "import sys,json; d=json.load(sys.stdin); [print(m['id']) for m in d.get('data',[])]" \
+    | { [ $# -ge 1 ] && grep -Ei "$1" || cat; }
+}
+
+# add-openai NAME BASE_URL MODEL API_KEY [ALIAS]
+# register one external OpenAI-compatible model (glm, kimi k3, deepseek, ...).
+# ALIAS is the id clients pick; default is MODEL. Use a claude-* alias to make
+# the model runnable from t3's Claude tab (which only lists claude-* slugs).
+add_openai() {
+  [ $# -ge 4 ] || die "usage: proxyctl add-openai NAME BASE_URL MODEL API_KEY [ALIAS]"
+  local name="$1" base="$2" model="$3" key="$4" alias="${5:-$3}"
+  cat >"$PROVIDERS/$name.yaml" <<YAML
+  - name: "$name"
+    base-url: "$base"
+    api-key-entries:
+      - api-key: "$key"
+    models:
+      - name: "$model"
+        alias: "$alias"
+YAML
+  reload
+  echo "proxyctl: added '$name' serving '$model' as alias '$alias'"
+}
+
+remove() {
+  [ $# -ge 1 ] || die "usage: proxyctl remove NAME"
+  rm -f "$PROVIDERS/$1.yaml" && reload && echo "proxyctl: removed '$1'"
+}
+
+# ***** codex plug/unplug (t3 Codex tab) *****
+
+codex_plug() {
+  [ -f "$CODEX_CFG" ] && [ ! -f "$CODEX_UNPLUGGED" ] && cp "$CODEX_CFG" "$CODEX_UNPLUGGED"
+  if grep -q '^model_provider = "cliproxy"' "$CODEX_CFG" 2>/dev/null; then echo "proxyctl: codex already plugged"; return; fi
+  python3 - "$CODEX_CFG" "$PORT" <<'PY'
+import re, sys
+p, port = sys.argv[1], sys.argv[2]
+s = open(p).read()
+if not re.search(r'^model_provider ', s, re.M):
+  s = re.sub(r'(^model = .*$)', r'\1\nmodel_provider = "cliproxy"', s, count=1, flags=re.M)
+else:
+  s = re.sub(r'^model_provider = .*$', 'model_provider = "cliproxy"', s, count=1, flags=re.M)
+if '[model_providers.cliproxy]' not in s:
+  s = s.rstrip() + f'\n\n[model_providers.cliproxy]\nname = "CLI Proxy API"\nbase_url = "http://127.0.0.1:{port}/v1"\nwire_api = "responses"\nenv_key = "CLIPROXY_API_KEY"\n'
+open(p, 'w').write(s)
+PY
+  echo "proxyctl: codex plugged. new t3 Codex threads list proxy models. keep CLIPROXY_API_KEY set."
+}
+
+codex_unplug() {
+  [ -f "$CODEX_UNPLUGGED" ] || die "no saved unplugged config at $CODEX_UNPLUGGED"
+  cp "$CODEX_UNPLUGGED" "$CODEX_CFG"
+  echo "proxyctl: codex unplugged (restored native config)."
+}
+
+# ***** t3 plug env (Claude tab + Codex tab) *****
+
+t3env() {
+  cat <<ENV
+# launch the t3 server with these so both tabs route through the proxy:
+export ANTHROPIC_BASE_URL="http://127.0.0.1:$PORT"
+export ANTHROPIC_AUTH_TOKEN="$KEY"
+export CLIPROXY_API_KEY="$KEY"
+# then start t3 as usual. unplug = start t3 without them. see ~/Proxy/bin/t3-plugged
+ENV
+}
+
+usage() {
+  cat <<USAGE
+proxyctl <command>
+  start | stop | restart | reload | status | logs [n]
+  models [filter]                       list model ids the proxy serves
+  add-openai NAME URL MODEL KEY [ALIAS] register an external model (glm, k3, ...)
+  remove NAME                           drop an external model
+  codex-plug | codex-unplug             route t3 Codex tab through the proxy
+  t3env                                 print env to launch t3 fully plugged
+USAGE
+}
+
+cmd="${1:-}"; shift || true
+case "$cmd" in
+  start) start ;;
+  stop) stop ;;
+  restart) restart ;;
+  reload) reload ;;
+  status) status ;;
+  logs) logs "$@" ;;
+  models) models "$@" ;;
+  add-openai) add_openai "$@" ;;
+  remove) remove "$@" ;;
+  codex-plug) codex_plug ;;
+  codex-unplug) codex_unplug ;;
+  t3env) t3env ;;
+  *) usage; [ -n "$cmd" ] && exit 1 || exit 0 ;;
+esac

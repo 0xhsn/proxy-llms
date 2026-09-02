@@ -1,0 +1,10 @@
+# downloaded by setup.sh, 64MB, not source
+bin/cli-proxy-api
+# upstream build sources, cloned separately
+CLIProxyAPI/
+Cli-Proxy-API-Management-Center/
+# logs and local state
+*.log
+# never commit credentials or assembled config with keys
+*auth*.json
+config.yaml
